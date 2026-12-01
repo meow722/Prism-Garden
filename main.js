@@ -50,8 +50,8 @@ const GESTURE_ZH = {
   Victory: "剪刀 · 绽放 BLOOM",
   OK: "OK · 换谱 SHIFT"
 };
-const CONF_THRESHOLD = 0.52;      // 常规手势灵敏度（降低以更快响应）
-const OK_MODEL_THRESHOLD = 0.45;  // 模型 OK 分类的兜底阈值（几何会二次确认）
+const CONF_THRESHOLD = 0.7;
+const OK_MODEL_THRESHOLD = 0.55; // 模型 OK 分类的兜底阈值（几何会二次确认）
 let gesture = "idle";
 let candidate = "idle";
 let candidateCount = 0;
@@ -61,8 +61,8 @@ let prevGesture = "idle";
 let okHoldFrames = 0;
 let okReady = true;
 let okCooldownEnd = 0;
-const OK_HOLD_NEED = 2;      // 连续 2 帧确认（更快触发换谱）
-const OK_COOLDOWN_MS = 1200;  // 换谱后冷却，离开 OK 手势后重新上膛
+const OK_HOLD_NEED = 3;      // 连续 3 帧确认（与全局平滑一致）
+const OK_COOLDOWN_MS = 1400;  // 换谱后冷却，离开 OK 手势后重新上膛
 
 // ---------- 手 / 鼠标 ----------
 const hand = { present: false, x: 0, y: 0, px: 0, py: 0, vx: 0, vy: 0, dirX: 1, dirY: 0 };
@@ -75,10 +75,6 @@ const N_SHARDS = 150;
 let shards = [];
 const rain = [];
 const dust = [];
-const caustics = [];
-const ripples = [];
-const trail = [];
-let flash = 0;
 
 function makeShards() {
   shards = [];
@@ -113,17 +109,6 @@ function makeShards() {
       cIdx: Math.floor(Math.random() * 3)
     });
   }
-  caustics.length = 0;
-  for (let i = 0; i < 28; i++) {
-    caustics.push({
-      x: Math.random() * W, y: Math.random() * H,
-      r: 26 + Math.random() * 74,
-      vx: (Math.random() - 0.5) * 0.32,
-      vy: (Math.random() - 0.5) * 0.32,
-      ph: Math.random() * Math.PI * 2,
-      cIdx: Math.floor(Math.random() * 5)
-    });
-  }
 }
 
 // ---------- 尺寸 ----------
@@ -145,9 +130,8 @@ makeShards();
 // ============================================================
 // 音频引擎
 // ============================================================
-let actx = null, master = null, reverb = null, echo = null, echoGain = null;
+let actx = null, master = null, reverb = null;
 let padGain = null, padFilter = null, padOscs = [];
-let padSub = null;
 let schedulerId = null;
 let step = 0, nextStepTime = 0;
 const STEP_DUR = 0.14;
@@ -172,54 +156,32 @@ function initAudio() {
   actx = new (window.AudioContext || window.webkitAudioContext)();
   master = actx.createGain();
   master.gain.value = soundOn ? 0.9 : 0;
-
-  // 混响
   reverb = actx.createConvolver();
   reverb.buffer = makeImpulse(actx);
   const revGain = actx.createGain();
-  revGain.gain.value = 0.5;
-
-  // 回声（延迟），让音符更有空间感
-  echo = actx.createDelay(1.0);
-  echo.delayTime.value = 0.31;
-  echoGain = actx.createGain();
-  echoGain.gain.value = 0.22;
-  const echoFilter = actx.createBiquadFilter();
-  echoFilter.type = "lowpass";
-  echoFilter.frequency.value = 2200;
-
+  revGain.gain.value = 0.45;
   master.connect(actx.destination);
   master.connect(reverb);
   reverb.connect(revGain);
   revGain.connect(actx.destination);
-  master.connect(echo);
-  echo.connect(echoFilter);
-  echoFilter.connect(echoGain);
-  echoGain.connect(echo);          // 反馈回路
-  echoGain.connect(actx.destination);
 
-  // Pad：失谐锯齿 + 低通
+  // Pad：两个失谐锯齿 + 低通
   padFilter = actx.createBiquadFilter();
   padFilter.type = "lowpass";
-  padFilter.frequency.value = 1000;
+  padFilter.frequency.value = 900;
   padGain = actx.createGain();
-  padGain.gain.value = 0.018;
+  padGain.gain.value = 0.02;
   padFilter.connect(padGain);
   padGain.connect(master);
   padGain.connect(reverb);
   for (let i = 0; i < 3; i++) {
     const o = actx.createOscillator();
     o.type = "sawtooth";
-    o.detune.value = (i - 1) * 9;
+    o.detune.value = (i - 1) * 7;
     o.connect(padFilter);
     o.start();
     padOscs.push(o);
   }
-  // 温暖低频正弦 sub
-  padSub = actx.createOscillator();
-  padSub.type = "sine";
-  padSub.connect(padGain);
-  padSub.start();
   setPadChord();
 
   nextStepTime = actx.currentTime + 0.1;
@@ -231,11 +193,8 @@ function setPadChord() {
   const p = PALETTES[paletteIdx];
   const chord = [0, 7, 12];
   padOscs.forEach((o, i) => {
-    o.frequency.setTargetAtTime(midiToFreq(p.rootMidi + chord[i]), actx.currentTime, 0.4);
+    o.frequency.setTargetAtTime(midiToFreq(p.rootMidi + chord[i]), actx.currentTime, 0.15);
   });
-  if (padSub) {
-    padSub.frequency.setTargetAtTime(midiToFreq(p.rootMidi - 12), actx.currentTime, 0.4);
-  }
 }
 
 function note(deg, octave, when, dur, type, peak, sendRev = true) {
@@ -295,25 +254,13 @@ function scheduleStep(when, s) {
 function edgeSound(g) {
   if (!actx || !soundOn) return;
   const t = actx.currentTime;
-  if (g === "Open_Palm") {
-    note(0, 0, t, 1.2, "sine", 0.10);
-    note(2, 1, t + 0.12, 1.4, "sine", 0.08);
-  }
-  if (g === "Closed_Fist") {
-    kick(t);
-    kick(t + 0.09);
-    note(0, -1, t, 0.6, "sine", 0.16);
-  }
-  if (g === "Pointing_Up") {
-    note(0, 1, t, 0.5, "triangle", 0.18);
-    note(1, 1, t + 0.06, 0.5, "triangle", 0.14);
-    note(2, 1, t + 0.12, 0.5, "triangle", 0.12);
-  }
+  if (g === "Closed_Fist") kick(t);
+  if (g === "Pointing_Up") note(0, 1, t, 0.5, "triangle", 0.18);
   if (g === "Victory") {
-    for (let i = 0; i < 8; i++) note((i * 2) % 5, 2, t + i * 0.045, 1.1, "sine", 0.12);
+    for (let i = 0; i < 6; i++) note(i, 2, t + i * 0.05, 1.0, "sine", 0.12);
   }
   if (g === "OK") {
-    for (let i = 0; i < 7; i++) note(i % 5, 1, t + i * 0.06, 0.8, "triangle", 0.13);
+    for (let i = 0; i < 5; i++) note(i, 1, t + i * 0.07, 0.7, "triangle", 0.14);
   }
 }
 
@@ -381,9 +328,9 @@ function detectOK(lms) {
   // 3) 食指弯曲：食指尖(8)比食指根(5)低或接近，区别于张掌
   const indexCurl = (lms[8].y - lms[5].y) / scale;
 
-  const circleOK = circleGap < 0.50;
-  const fingersOK = midExt > 0.08 && ringExt > 0.06 && pinkyExt > 0.03;
-  const curlOK = indexCurl > -0.09;
+  const circleOK = circleGap < 0.42;
+  const fingersOK = midExt > 0.12 && ringExt > 0.10 && pinkyExt > 0.06;
+  const curlOK = indexCurl > -0.05;
 
   return circleOK && fingersOK && curlOK;
 }
@@ -475,7 +422,7 @@ function feedCandidate(name) {
     candidate = name;
     candidateCount = 1;
   }
-  if (candidateCount >= 2 && candidate !== gesture) {
+  if (candidateCount >= 3 && candidate !== gesture) {
     setGesture(candidate);
   }
 }
@@ -484,9 +431,6 @@ function setGesture(name) {
   prevGesture = gesture;
   gesture = name;
   gestureLabel.textContent = GESTURE_ZH[name];
-  // 视觉反馈：冲击波 + 屏幕闪光
-  spawnRipple();
-  flash = Math.max(flash, name === "OK" ? 0.9 : 0.5);
   // 边缘事件
   if (name === "Victory") burstShards();
   if (name === "OK") {
@@ -798,9 +742,9 @@ function getPrismSprite(shape, rgb) {
   return prismCache.get(key);
 }
 
-function drawShard(m, t) {
+function drawShard(m) {
   const depth = 1 + m.z * 0.35;
-  let scale = depth * (1 + 0.05 * Math.sin(t * 0.0012 + m.seed));
+  let scale = depth;
   if (gesture === "Closed_Fist") scale *= 0.82;
   if (gesture === "Victory") scale *= 1.08;
   const s = m.size * scale;
@@ -808,18 +752,11 @@ function drawShard(m, t) {
   const alpha = Math.min(1, 0.32 + (m.z + 1) * 0.18);
   const sprite = getPrismSprite(m.shape, c);
   const d = s * (SPRITE_PX / SPRITE_R);
-  // 周期性镜面闪烁（glint），让棱镜随机"眨"一下
-  const glint = Math.pow(Math.max(0, Math.sin(t * 0.003 + m.seed * 7)), 14);
   ctx.save();
   ctx.translate(m.x, m.y);
   ctx.rotate(m.rot);
   ctx.globalAlpha = alpha;
   ctx.drawImage(sprite, -d / 2, -d / 2, d, d);
-  if (glint > 0.02) {
-    ctx.globalCompositeOperation = "lighter";
-    ctx.globalAlpha = alpha * glint * 0.9;
-    ctx.drawImage(sprite, -d / 2, -d / 2, d, d);
-  }
   ctx.restore();
 }
 
@@ -861,15 +798,11 @@ function drawHandGlow() {
   if (!hand.present) return;
   const c = mixColors[0];
   const r = gesture === "Closed_Fist" ? 120 : 220;
-  const strength = gesture === "idle" ? 0.06 : (gesture === "Closed_Fist" ? 0.30 : 0.22);
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
   const g = ctx.createRadialGradient(hand.x, hand.y, 0, hand.x, hand.y, r);
-  g.addColorStop(0, rgba(c, strength));
+  g.addColorStop(0, rgba(c, gesture === "idle" ? 0.05 : 0.18));
   g.addColorStop(1, rgba(c, 0));
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, W, H);
-  ctx.restore();
 }
 
 // 环境浮尘：缓慢漂移的微光粒子，增加空间层次
@@ -911,107 +844,17 @@ function drawOKRing() {
   ctx.restore();
 }
 
-// 彩色焦散光斑：模拟棱镜折射到地面的彩色光晕
-function drawCaustics(t) {
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  for (const k of caustics) {
-    k.x += k.vx; k.y += k.vy;
-    if (k.x < -80) k.x = W + 80; else if (k.x > W + 80) k.x = -80;
-    if (k.y < -80) k.y = H + 80; else if (k.y > H + 80) k.y = -80;
-    const c = mixColors[k.cIdx % mixColors.length];
-    const r = k.r * (0.8 + 0.3 * Math.sin(t * 0.0006 + k.ph));
-    const g = ctx.createRadialGradient(k.x, k.y, 0, k.x, k.y, r);
-    g.addColorStop(0, rgba(c, 0.10));
-    g.addColorStop(1, rgba(c, 0));
-    ctx.fillStyle = g;
-    ctx.fillRect(k.x - r, k.y - r, r * 2, r * 2);
-  }
-  ctx.restore();
-}
-
-// 手势拖尾：跟随手部移动的光迹
-function updateTrail() {
-  if (hand.present) {
-    trail.push({ x: hand.x, y: hand.y, life: 1 });
-    if (trail.length > 28) trail.shift();
-  } else if (trail.length) {
-    trail.shift();
-  }
-  for (const p of trail) p.life *= 0.92;
-}
-
-function drawTrail() {
-  if (!trail.length) return;
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  const c = mixColors[0];
-  for (let i = 0; i < trail.length; i++) {
-    const p = trail[i];
-    const r = 3 + (i / trail.length) * 14;
-    const g = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r);
-    g.addColorStop(0, rgba(c, 0.26 * p.life));
-    g.addColorStop(1, rgba(c, 0));
-    ctx.fillStyle = g;
-    ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
-  }
-  ctx.restore();
-}
-
-// 手势切换冲击波
-function spawnRipple() {
-  ripples.push({
-    x: hand.present ? hand.x : W / 2,
-    y: hand.present ? hand.y : H / 2,
-    r: 12, vr: 9, life: 1
-  });
-}
-
-function drawRipples() {
-  for (let i = ripples.length - 1; i >= 0; i--) {
-    const r = ripples[i];
-    r.r += r.vr;
-    r.vr *= 0.94;
-    r.life *= 0.92;
-    if (r.life < 0.03) { ripples.splice(i, 1); continue; }
-    const c = mixColors[3] || mixColors[0];
-    ctx.save();
-    ctx.globalCompositeOperation = "lighter";
-    ctx.strokeStyle = rgba(c, 0.5 * r.life);
-    ctx.lineWidth = 2 + 3 * r.life;
-    ctx.beginPath();
-    ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.restore();
-  }
-}
-
-// 全屏闪光：手势切换/换谱时的瞬时反馈
-function drawFlash() {
-  if (flash <= 0.003) { flash = 0; return; }
-  ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  ctx.fillStyle = rgba({ r: 255, g: 255, b: 255 }, flash * 0.32);
-  ctx.fillRect(0, 0, W, H);
-  ctx.restore();
-  flash *= 0.88;
-}
-
 function render(t) {
   updateColorMix();
   drawBackground(t);
-  drawCaustics(t);
   drawDust();
   drawRain();
-  drawTrail();
   drawBeam();
   // 按深度排序，先画远的
   const sorted = [...shards].sort((a, b) => a.z - b.z);
-  for (const m of sorted) drawShard(m, t);
+  for (const m of sorted) drawShard(m);
   drawHandGlow();
-  drawRipples();
   drawOKRing();
-  drawFlash();
 }
 
 // ============================================================
@@ -1020,7 +863,6 @@ function render(t) {
 function loop(t) {
   detectFrame();
   applyForces();
-  updateTrail();
   render(t);
   requestAnimationFrame(loop);
 }
