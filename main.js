@@ -51,10 +51,18 @@ const GESTURE_ZH = {
   OK: "OK · 换谱 SHIFT"
 };
 const CONF_THRESHOLD = 0.7;
+const OK_MODEL_THRESHOLD = 0.55; // 模型 OK 分类的兜底阈值（几何会二次确认）
 let gesture = "idle";
 let candidate = "idle";
 let candidateCount = 0;
 let prevGesture = "idle";
+
+// OK 换谱：保持帧 + 冷却状态机，防止一次手势连触发
+let okHoldFrames = 0;
+let okReady = true;
+let okCooldownEnd = 0;
+const OK_HOLD_NEED = 3;      // 连续 3 帧确认（与全局平滑一致）
+const OK_COOLDOWN_MS = 1400;  // 换谱后冷却，离开 OK 手势后重新上膛
 
 // ---------- 手 / 鼠标 ----------
 const hand = { present: false, x: 0, y: 0, px: 0, py: 0, vx: 0, vy: 0, dirX: 1, dirY: 0 };
@@ -66,6 +74,7 @@ let soundOn = true;
 const N_SHARDS = 150;
 let shards = [];
 const rain = [];
+const dust = [];
 
 function makeShards() {
   shards = [];
@@ -88,6 +97,17 @@ function makeShards() {
   rain.length = 0;
   for (let i = 0; i < 70; i++) {
     rain.push({ x: Math.random() * W, y: Math.random() * H, len: 12 + Math.random() * 30, sp: 2 + Math.random() * 4 });
+  }
+  dust.length = 0;
+  for (let i = 0; i < 60; i++) {
+    dust.push({
+      x: Math.random() * W, y: Math.random() * H,
+      r: 1 + Math.random() * 2.4,
+      vx: (Math.random() - 0.5) * 0.18,
+      vy: 0.1 + Math.random() * 0.3,
+      a: 0.05 + Math.random() * 0.12,
+      cIdx: Math.floor(Math.random() * 3)
+    });
   }
 }
 
@@ -286,6 +306,35 @@ async function startCamera() {
   }
 }
 
+// ---------- 关键点几何：自定义 OK 手势识别（不依赖模型分类） ----------
+function lmDist(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+// 检测 OK：拇指尖(4)与食指尖(8)相触成圈，中指/无名指/小指三指伸展
+function detectOK(lms) {
+  // 以腕(0)→中指根(9)为手掌尺度基准，消除远近影响
+  const scale = lmDist(lms[0], lms[9]) || 1e-6;
+
+  // 1) 拇指尖与食指尖间距足够小（成圈）
+  const circleGap = lmDist(lms[4], lms[8]) / scale;
+
+  // 2) 中/无名/小指伸展：指尖明显高于指根（图像坐标 y 更小）
+  const ext = (tip, pip) => (lms[pip].y - lms[tip].y) / scale;
+  const midExt = ext(12, 10);
+  const ringExt = ext(16, 14);
+  const pinkyExt = ext(20, 18);
+
+  // 3) 食指弯曲：食指尖(8)比食指根(5)低或接近，区别于张掌
+  const indexCurl = (lms[8].y - lms[5].y) / scale;
+
+  const circleOK = circleGap < 0.42;
+  const fingersOK = midExt > 0.12 && ringExt > 0.10 && pinkyExt > 0.06;
+  const curlOK = indexCurl > -0.05;
+
+  return circleOK && fingersOK && curlOK;
+}
+
 function detectFrame() {
   if (recognizer && video.readyState >= 2 && video.videoWidth > 0) {
     if (video.currentTime !== lastVideoTime) {
@@ -298,12 +347,22 @@ function detectFrame() {
       if (result && result.gestures && result.gestures.length > 0) {
         const cat = result.gestures[0][0];
         const lms = result.landmarks[0];
-        if (cat.score >= CONF_THRESHOLD) feedCandidate(cat.categoryName);
-        else feedCandidate("idle");
+
+        // 三路判定：自定义几何 OK 优先；模型 OK 低阈值兜底；其余走常规阈值
+        let name = "idle";
+        const geomOK = detectOK(lms);
+        if (geomOK) name = "OK";
+        else if (cat.categoryName === "OK" && cat.score >= OK_MODEL_THRESHOLD) name = "OK";
+        else if (cat.score >= CONF_THRESHOLD) name = cat.categoryName;
+        feedCandidate(name);
+
+        if (name === "OK") okHoldFrames++; else okHoldFrames = 0;
+
         updateHandFromLandmarks(lms);
         if (skeletonOn) drawSkeleton(lms);
       } else {
         feedCandidate("idle");
+        okHoldFrames = 0;
         hand.present = false;
         octx.clearRect(0, 0, overlay.width, overlay.height);
       }
@@ -374,8 +433,19 @@ function setGesture(name) {
   gestureLabel.textContent = GESTURE_ZH[name];
   // 边缘事件
   if (name === "Victory") burstShards();
-  if (name === "OK") shiftPalette();
-  edgeSound(name);
+  if (name === "OK") {
+    // 冷却期内或未上膛：只显示手势，不重复换谱
+    if (okReady && performance.now() >= okCooldownEnd) {
+      shiftPalette();
+      edgeSound(name);
+      okReady = false;
+      okCooldownEnd = performance.now() + OK_COOLDOWN_MS;
+    }
+  } else {
+    edgeSound(name);
+    // 离开 OK 手势后重新上膛
+    if (prevGesture === "OK") okReady = true;
+  }
   updatePadTarget();
   // 测试面板高亮
   document.querySelectorAll(".test-btns button").forEach(b => {
@@ -514,6 +584,164 @@ function drawBackground(t) {
   }
 }
 
+// ---------- 棱镜精灵缓存：预渲染多切面玻璃棱镜 ----------
+const SPRITE_PX = 128;            // 精灵画布尺寸
+const SPRITE_R = 48;              // 1 个棱镜单位对应的像素
+const prismCache = new Map();
+
+function shade(c, amt) {
+  // amt > 0 向白色提亮，< 0 向黑色压暗
+  const p = Math.abs(amt);
+  const target = amt >= 0 ? 255 : 0;
+  return {
+    r: Math.round(c.r + (target - c.r) * p),
+    g: Math.round(c.g + (target - c.g) * p),
+    b: Math.round(c.b + (target - c.b) * p)
+  };
+}
+
+// 按归一化坐标画多边形（坐标即棱镜单位）
+function fpoly(c, pts, fill) {
+  c.beginPath();
+  c.moveTo(pts[0][0] * SPRITE_R, pts[0][1] * SPRITE_R);
+  for (let i = 1; i < pts.length; i++) c.lineTo(pts[i][0] * SPRITE_R, pts[i][1] * SPRITE_R);
+  c.closePath();
+  c.fillStyle = fill;
+  c.fill();
+}
+
+function fpath(c, shape) {
+  c.beginPath();
+  if (shape === 0) {
+    c.moveTo(0, -0.7 * SPRITE_R);
+    c.lineTo(0.5 * SPRITE_R, 0);
+    c.lineTo(0, 0.7 * SPRITE_R);
+    c.lineTo(-0.5 * SPRITE_R, 0);
+  } else if (shape === 1) {
+    c.moveTo(0, -0.7 * SPRITE_R);
+    c.quadraticCurveTo(0.6 * SPRITE_R, -0.1 * SPRITE_R, 0, 0.7 * SPRITE_R);
+    c.quadraticCurveTo(-0.6 * SPRITE_R, -0.1 * SPRITE_R, 0, -0.7 * SPRITE_R);
+  } else {
+    c.moveTo(0, -0.7 * SPRITE_R);
+    c.lineTo(0.6 * SPRITE_R, 0.5 * SPRITE_R);
+    c.lineTo(-0.6 * SPRITE_R, 0.5 * SPRITE_R);
+  }
+  c.closePath();
+}
+
+function makePrismSprite(shape, base) {
+  const cv = document.createElement("canvas");
+  cv.width = cv.height = SPRITE_PX;
+  const c = cv.getContext("2d");
+  c.translate(SPRITE_PX / 2, SPRITE_PX / 2);
+
+  // 1) 外发光
+  const glow = c.createRadialGradient(0, 0, 2, 0, 0, SPRITE_R * 1.25);
+  glow.addColorStop(0, rgba(base, 0.5));
+  glow.addColorStop(0.55, rgba(base, 0.16));
+  glow.addColorStop(1, rgba(base, 0));
+  c.fillStyle = glow;
+  c.beginPath();
+  c.arc(0, 0, SPRITE_R * 1.25, 0, Math.PI * 2);
+  c.fill();
+
+  // 2) 主体渐变
+  const body = c.createLinearGradient(0, -SPRITE_R, 0, SPRITE_R);
+  body.addColorStop(0, rgba(shade(base, 0.55), 0.95));
+  body.addColorStop(0.45, rgba(base, 0.95));
+  body.addColorStop(1, rgba(shade(base, -0.3), 0.95));
+  fpath(c, shape);
+  c.fillStyle = body;
+  c.fill();
+
+  // 3) 内部切面
+  const light = shade(base, 0.35), lighter = shade(base, 0.62), dark = shade(base, -0.2);
+  if (shape === 0) {
+    fpoly(c, [[0, -0.7], [-0.5, 0], [0, 0]], rgba(lighter, 0.55));
+    fpoly(c, [[0, -0.7], [0.5, 0], [0, 0]], rgba(light, 0.4));
+    fpoly(c, [[-0.5, 0], [0, 0.7], [0, 0]], rgba(dark, 0.35));
+    fpoly(c, [[0.5, 0], [0, 0.7], [0, 0]], rgba(base, 0.25));
+  } else if (shape === 1) {
+    // 左半（亮）/ 右半（暗）
+    fpoly(c, [[0, -0.7], [0, 0.7], [-0.32, 0.28]], rgba(light, 0.45));
+    fpoly(c, [[0, -0.7], [0.32, 0.28], [0, 0.7]], rgba(dark, 0.3));
+    fpoly(c, [[0, -0.7], [-0.16, -0.12], [0.16, -0.12]], rgba(lighter, 0.5));
+  } else {
+    fpoly(c, [[0, -0.7], [-0.6, 0.5], [0, 0.05]], rgba(lighter, 0.5));
+    fpoly(c, [[0, -0.7], [0, 0.05], [0.6, 0.5]], rgba(light, 0.35));
+    fpoly(c, [[-0.6, 0.5], [0.6, 0.5], [0, 0.05]], rgba(dark, 0.32));
+  }
+
+  // 4) 彩虹折射纹
+  c.lineCap = "round";
+  if (shape === 1) {
+    const rg = c.createLinearGradient(0, -0.35 * SPRITE_R, 0, 0.25 * SPRITE_R);
+    rg.addColorStop(0, "rgba(45,212,191,0.55)");
+    rg.addColorStop(0.5, "rgba(167,139,250,0.45)");
+    rg.addColorStop(1, "rgba(244,114,182,0.4)");
+    c.strokeStyle = rg;
+    c.lineWidth = 1.4;
+    c.beginPath();
+    c.moveTo(-0.1 * SPRITE_R, -0.32 * SPRITE_R);
+    c.lineTo(-0.1 * SPRITE_R, 0.22 * SPRITE_R);
+    c.stroke();
+  } else {
+    const rg = c.createLinearGradient(-0.3 * SPRITE_R, 0, 0.3 * SPRITE_R, 0);
+    rg.addColorStop(0, "rgba(45,212,191,0.55)");
+    rg.addColorStop(0.5, "rgba(167,139,250,0.45)");
+    rg.addColorStop(1, "rgba(251,191,36,0.4)");
+    c.strokeStyle = rg;
+    c.lineWidth = 1.3;
+    c.beginPath();
+    c.moveTo(-0.26 * SPRITE_R, 0.1 * SPRITE_R);
+    c.lineTo(0.26 * SPRITE_R, -0.14 * SPRITE_R);
+    c.stroke();
+  }
+
+  // 5) 边缘：整体白描边 + 顶部亮边
+  fpath(c, shape);
+  c.strokeStyle = "rgba(255,255,255,0.7)";
+  c.lineWidth = 1.4;
+  c.stroke();
+  c.strokeStyle = "rgba(255,255,255,0.95)";
+  c.lineWidth = 2;
+  c.beginPath();
+  if (shape === 0) {
+    c.moveTo(-0.5 * SPRITE_R, 0);
+    c.lineTo(0, -0.7 * SPRITE_R);
+    c.lineTo(0.5 * SPRITE_R, 0);
+  } else if (shape === 1) {
+    c.moveTo(0, -0.7 * SPRITE_R);
+    c.quadraticCurveTo(-0.6 * SPRITE_R, -0.1 * SPRITE_R, 0, 0.7 * SPRITE_R);
+  } else {
+    c.moveTo(-0.6 * SPRITE_R, 0.5 * SPRITE_R);
+    c.lineTo(0, -0.7 * SPRITE_R);
+    c.lineTo(0.6 * SPRITE_R, 0.5 * SPRITE_R);
+  }
+  c.stroke();
+
+  // 6) 镜面高光
+  c.strokeStyle = "rgba(255,255,255,0.95)";
+  c.lineWidth = 2.2;
+  c.beginPath();
+  c.moveTo(-0.22 * SPRITE_R, -0.38 * SPRITE_R);
+  c.lineTo(-0.02 * SPRITE_R, -0.42 * SPRITE_R);
+  c.stroke();
+  c.fillStyle = "rgba(255,255,255,0.9)";
+  c.beginPath();
+  c.arc(0.12 * SPRITE_R, -0.18 * SPRITE_R, 1.7, 0, Math.PI * 2);
+  c.fill();
+
+  return cv;
+}
+
+function getPrismSprite(shape, rgb) {
+  const q = (v) => Math.round(v / 16) * 16;
+  const key = `${shape}|${q(rgb.r)},${q(rgb.g)},${q(rgb.b)}`;
+  if (!prismCache.has(key)) prismCache.set(key, makePrismSprite(shape, rgb));
+  return prismCache.get(key);
+}
+
 function drawShard(m) {
   const depth = 1 + m.z * 0.35;
   let scale = depth;
@@ -521,43 +749,14 @@ function drawShard(m) {
   if (gesture === "Victory") scale *= 1.08;
   const s = m.size * scale;
   const c = mixColors[m.cIdx % mixColors.length];
-  const alpha = 0.32 + (m.z + 1) * 0.18;
+  const alpha = Math.min(1, 0.32 + (m.z + 1) * 0.18);
+  const sprite = getPrismSprite(m.shape, c);
+  const d = s * (SPRITE_PX / SPRITE_R);
   ctx.save();
   ctx.translate(m.x, m.y);
   ctx.rotate(m.rot);
-  // 填充
-  ctx.beginPath();
-  if (m.shape === 0) {
-    // 菱形
-    ctx.moveTo(0, -s * 0.7);
-    ctx.lineTo(s * 0.5, 0);
-    ctx.lineTo(0, s * 0.7);
-    ctx.lineTo(-s * 0.5, 0);
-  } else if (m.shape === 1) {
-    // 鳞片（透镜）
-    ctx.moveTo(0, -s * 0.7);
-    ctx.quadraticCurveTo(s * 0.6, -s * 0.1, 0, s * 0.7);
-    ctx.quadraticCurveTo(-s * 0.6, -s * 0.1, 0, -s * 0.7);
-  } else {
-    // 三角
-    ctx.moveTo(0, -s * 0.7);
-    ctx.lineTo(s * 0.6, s * 0.5);
-    ctx.lineTo(-s * 0.6, s * 0.5);
-  }
-  ctx.closePath();
-  const g = ctx.createLinearGradient(0, -s, 0, s);
-  g.addColorStop(0, rgba(c, alpha + 0.15));
-  g.addColorStop(1, rgba(c, alpha * 0.5));
-  ctx.fillStyle = g;
-  ctx.fill();
-  ctx.strokeStyle = rgba({ r: 255, g: 255, b: 255 }, 0.7);
-  ctx.lineWidth = 1.4;
-  ctx.stroke();
-  // 高光
-  ctx.beginPath();
-  ctx.arc(-s * 0.15, -s * 0.25, s * 0.09, 0, Math.PI * 2);
-  ctx.fillStyle = "rgba(255,255,255,0.85)";
-  ctx.fill();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(sprite, -d / 2, -d / 2, d, d);
   ctx.restore();
 }
 
@@ -606,15 +805,56 @@ function drawHandGlow() {
   ctx.fillRect(0, 0, W, H);
 }
 
+// 环境浮尘：缓慢漂移的微光粒子，增加空间层次
+function drawDust() {
+  for (const d of dust) {
+    d.x += d.vx;
+    d.y += d.vy;
+    if (d.y > H + 5) { d.y = -5; d.x = Math.random() * W; }
+    if (d.x < -5) d.x = W + 5;
+    if (d.x > W + 5) d.x = -5;
+    ctx.fillStyle = rgba(mixColors[d.cIdx], d.a);
+    ctx.beginPath();
+    ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+// OK 换谱进度环：保持时填充，冷却时回退
+function drawOKRing() {
+  if (!hand.present) return;
+  const active = gesture === "OK" || candidate === "OK";
+  if (!active) return;
+  let frac;
+  if (okReady) frac = Math.min(1, okHoldFrames / OK_HOLD_NEED);
+  else frac = Math.max(0, (okCooldownEnd - performance.now()) / OK_COOLDOWN_MS);
+  const c = mixColors[3] || mixColors[0];
+  const r = 46;
+  ctx.save();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = rgba(c, 0.22);
+  ctx.beginPath();
+  ctx.arc(hand.x, hand.y, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = rgba(c, 0.95);
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(hand.x, hand.y, r, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
+  ctx.stroke();
+  ctx.restore();
+}
+
 function render(t) {
   updateColorMix();
   drawBackground(t);
+  drawDust();
   drawRain();
   drawBeam();
   // 按深度排序，先画远的
   const sorted = [...shards].sort((a, b) => a.z - b.z);
   for (const m of sorted) drawShard(m);
   drawHandGlow();
+  drawOKRing();
 }
 
 // ============================================================
